@@ -143,20 +143,47 @@ class CommandeRepository {
     double montant = 0,
     double avance = 0,
     String photo = '',
+    bool enregistrerAvance = false,
   }) async {
     final db = await _db;
-    final id = await IdGenerator.next(db, 'commandes');
-    final commande = Commande(
-      id: id, client: client, modele: modele, couturier: couturier, statut: statut,
-      dateEssayage: dateEssayage, livraison: livraison, montant: montant, avance: avance, photo: photo,
-    );
-    await db.insert('commandes', commande.toMap());
-    return commande;
+    return db.transaction((txn) async {
+      final id = await IdGenerator.next(txn, 'commandes');
+      final commande = Commande(
+        id: id, client: client, modele: modele, couturier: couturier, statut: statut,
+        dateEssayage: dateEssayage, livraison: livraison, montant: montant, avance: avance, photo: photo,
+      );
+      await txn.insert('commandes', commande.toMap());
+      if (enregistrerAvance && avance > 0) {
+        final paiement = Paiement(
+          id: await IdGenerator.next(txn, 'paiements'), client: client,
+          montant: avance, mode: 'Espèces', reference: id, date: _todayFr(),
+        );
+        await txn.insert('paiements', paiement.toMap());
+        final facture = Facture(
+          id: await IdGenerator.next(txn, 'factures'), client: client,
+          montant: montant, statut: _statutFacture(commande),
+          solde: commande.solde, date: _todayFr(), commandeId: id,
+        );
+        await txn.insert('factures', facture.toMap());
+      }
+      return commande;
+    });
   }
 
   Future<void> update(Commande commande) async {
     final db = await _db;
-    await db.update('commandes', commande.toMap(), where: 'id = ?', whereArgs: [commande.id]);
+    await db.transaction((txn) async {
+      final actuelle = await _commandePourPaiement(txn, commande.id);
+      if (!commande.montant.isFinite || commande.montant < actuelle.avance) {
+        throw StateError('Le total doit couvrir les versements déjà enregistrés.');
+      }
+      if (actuelle.avance > 0 && actuelle.client != commande.client) {
+        throw StateError('Le client ne peut plus être changé après un versement.');
+      }
+      final miseAJour = commande.copyWith(avance: actuelle.avance);
+      await txn.update('commandes', miseAJour.toMap(), where: 'id = ?', whereArgs: [commande.id]);
+      await _actualiserFacturesCommande(txn, miseAJour);
+    });
   }
 
   Future<void> updateStatut(String id, String statut) async {
@@ -205,17 +232,41 @@ class FactureRepository {
     await db.delete('factures', where: 'id = ?', whereArgs: [facture.id]);
   }
 
-  /// Crée automatiquement une facture à partir d'une commande — même
-  /// logique que le bouton "Facturer" sur les autres versions.
   Future<Facture> creerDepuisCommande(Commande commande) async {
-    final solde = commande.solde;
-    final statut = solde == 0 && commande.montant > 0
-        ? 'Payée'
-        : commande.avance > 0
-            ? 'Partielle'
-            : 'Impayée';
-    return create(client: commande.client, montant: commande.montant, statut: statut, solde: solde, commandeId: commande.id);
+    final db = await _db;
+    return db.transaction((txn) async {
+      final actuelle = await _commandePourPaiement(txn, commande.id);
+      final rows = await txn.query('factures', where: 'commandeId = ?',
+          whereArgs: [actuelle.id], orderBy: 'rowid', limit: 1);
+      await _actualiserFacturesCommande(txn, actuelle);
+      final facture = Facture(
+        id: rows.isEmpty ? await IdGenerator.next(txn, 'factures') : rows.first['id'] as String,
+        client: actuelle.client, montant: actuelle.montant,
+        statut: _statutFacture(actuelle), solde: actuelle.solde,
+        date: rows.isEmpty ? _todayFr() : Facture.fromMap(rows.first).date,
+        commandeId: actuelle.id,
+      );
+      if (rows.isEmpty) await txn.insert('factures', facture.toMap());
+      return facture;
+    });
   }
+}
+
+Future<Commande> _commandePourPaiement(DatabaseExecutor db, String id) async {
+  final rows = await db.query('commandes', where: 'id = ?', whereArgs: [id]);
+  if (rows.isEmpty) throw StateError('Cette commande est introuvable.');
+  return Commande.fromMap(rows.first);
+}
+
+String _statutFacture(Commande c) => c.solde == 0 && c.montant > 0
+    ? 'Payée'
+    : c.avance > 0 ? 'Partielle' : 'Impayée';
+
+Future<void> _actualiserFacturesCommande(DatabaseExecutor db, Commande c) async {
+  await db.update('factures', {
+    'client': c.client, 'montant': c.montant, 'solde': c.solde,
+    'statut': _statutFacture(c),
+  }, where: 'commandeId = ?', whereArgs: [c.id]);
 }
 
 String _todayFr() {
@@ -242,7 +293,36 @@ class PaiementRepository {
     return p;
   }
 
+  Future<({Paiement paiement, Commande commande})> verserSurCommande({
+    required String commandeId,
+    required String client,
+    required double montant,
+    required String mode,
+  }) async {
+    final db = await _db;
+    return db.transaction((txn) async {
+      final commande = await _commandePourPaiement(txn, commandeId);
+      if (commande.client != client) throw StateError('Le client de la commande a changé.');
+      if (!montant.isFinite || montant <= 0 || montant > commande.solde) {
+        throw StateError('Le versement doit être positif et inférieur ou égal au solde.');
+      }
+      final paiement = Paiement(
+        id: await IdGenerator.next(txn, 'paiements'), client: commande.client,
+        montant: montant, mode: mode, reference: commande.id, date: _todayFr(),
+      );
+      final updated = commande.copyWith(avance: commande.avance + montant);
+      await txn.insert('paiements', paiement.toMap());
+      await txn.update('commandes', {'avance': updated.avance},
+          where: 'id = ?', whereArgs: [commande.id]);
+      await _actualiserFacturesCommande(txn, updated);
+      return (paiement: paiement, commande: updated);
+    });
+  }
+
   Future<void> delete(Paiement p) async {
+    if (p.reference.startsWith('CMD-')) {
+      throw StateError('Ce versement est lié à une commande.');
+    }
     final db = await _db;
     await _trash.moveToTrash('paiements', p.toMap());
     await db.delete('paiements', where: 'id = ?', whereArgs: [p.id]);

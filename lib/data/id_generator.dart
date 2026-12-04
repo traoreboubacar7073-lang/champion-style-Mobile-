@@ -20,7 +20,7 @@ class IdGenerator {
     'ventes_boutique': 'VB',
   };
 
-  static Future<String> next(Database db, String table) async {
+  static Future<String> next(DatabaseExecutor db, String table) async {
     final prefix = _prefixes[table] ?? 'ID';
     final rows = await db.query(table, columns: ['id']);
     int maxNum = switch (table) {

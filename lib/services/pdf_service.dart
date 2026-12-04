@@ -150,6 +150,7 @@ class PdfService {
     required String date,
     String? referenceFacture,
     double? soldeRestant,
+    double? totalVerse,
   }) async {
     final doc = pw.Document();
     final logo = await _loadLogo();
@@ -169,7 +170,7 @@ class PdfService {
               pw.Text('Reçu de : $client', style: pw.TextStyle(fontSize: 13, color: _dark, fontWeight: pw.FontWeight.bold)),
               if (referenceFacture != null) ...[
                 pw.SizedBox(height: 4),
-                pw.Text('Référence facture : $referenceFacture', style: pw.TextStyle(fontSize: 10, color: _grey)),
+                pw.Text('Référence : $referenceFacture', style: pw.TextStyle(fontSize: 10, color: _grey)),
               ],
               pw.SizedBox(height: 20),
               pw.Container(
@@ -182,6 +183,8 @@ class PdfService {
                     pw.Text('Montant reçu', style: pw.TextStyle(fontSize: 10, color: _grey)),
                     pw.SizedBox(height: 4),
                     pw.Text(fmtFcfa(montant), style: pw.TextStyle(fontSize: 24, fontWeight: pw.FontWeight.bold, color: _gold)),
+                    if (totalVerse != null)
+                      _ligneMontant('Total versé', fmtFcfa(totalVerse)),
                     if (soldeRestant != null) ...[
                       pw.SizedBox(height: 12),
                       pw.Divider(color: _grey, thickness: 0.5),

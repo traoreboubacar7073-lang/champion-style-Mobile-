@@ -8,7 +8,8 @@ import '../theme/app_theme.dart';
 import '../theme/business_info.dart';
 import '../widgets/shared_widgets.dart';
 import '../services/whatsapp_service.dart';
-import 'factures_screen.dart';
+import 'package:flutter/services.dart';
+import '../services/pdf_service.dart';
 
 const List<String> statutsCommande = ['Nouvelle', 'En cours', 'Essayage', 'Prête', 'Livrée'];
 
@@ -76,14 +77,8 @@ class _CommandesScreenState extends State<CommandesScreen> {
           _load();
           if (s == 'Prête') _proposerMessageWhatsapp(c);
         },
-        onFacturer: () async {
-          final facture = await FactureRepository().creerDepuisCommande(c);
-          if (!mounted) return;
-          Navigator.of(context).pop();
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Facture ${facture.id} créée.'), backgroundColor: AppColors.deepGreen),
-          );
-        },
+        telephone: _clients.where((client) => client.nom == c.client).length == 1
+            ? _clients.firstWhere((client) => client.nom == c.client).tel : '',
         onDelete: () async {
           final confirme = await confirmDelete(context, nom: '${c.id} — ${c.client}', typeElement: 'cette commande');
           if (!confirme) return;
@@ -287,46 +282,46 @@ class _CommandeFormState extends State<_CommandeForm> {
 
   Future<void> _save() async {
     if (_client == null || (_modele == null || _modele!.trim().isEmpty)) return;
+    if (_saving) return;
+    final montant = double.tryParse(_montantCtrl.text.replaceAll(',', '.')) ?? 0;
+    final avance = double.tryParse(_avanceCtrl.text.replaceAll(',', '.')) ?? 0;
+    if (!montant.isFinite || !avance.isFinite || avance < 0 || montant < avance) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Vérifie le total et les montants versés.')),
+      );
+      return;
+    }
     setState(() => _saving = true);
-    final montant = double.tryParse(_montantCtrl.text) ?? 0;
-    final avance = double.tryParse(_avanceCtrl.text) ?? 0;
     final livraisonTexte = _livraison != null ? _fmtDate(_livraison!) : _fmtDate(DateTime.now());
     final essayageTexte = _essayage != null ? _fmtDate(_essayage!) : '';
 
-    if (widget.existing != null) {
-      final ancienneAvance = widget.existing!.avance;
-      final updated = widget.existing!.copyWith(
-        client: _client!, modele: _modele!.trim(), couturier: _couturier ?? '',
-        statut: _statut, livraison: livraisonTexte, dateEssayage: essayageTexte, montant: montant, avance: avance,
-      );
-      await _repo.update(updated);
-      // Si l'avance a augmenté par rapport à ce qu'elle était, la différence
-      // est un vrai nouveau versement du client — on l'enregistre comme
-      // paiement réel, pour que "Total versé" et les rapports restent exacts.
-      if (avance > ancienneAvance) {
-        await PaiementRepository().create(
-          client: _client!, montant: avance - ancienneAvance, mode: 'Espèces', reference: widget.existing!.id,
+    try {
+      if (widget.existing != null) {
+        final updated = widget.existing!.copyWith(
+          client: _client!, modele: _modele!.trim(), couturier: _couturier ?? '',
+          statut: _statut, livraison: livraisonTexte, dateEssayage: essayageTexte, montant: montant,
+        );
+        await _repo.update(updated);
+      } else {
+        await _repo.create(
+          client: _client!,
+          modele: _modele!.trim(),
+          couturier: _couturier ?? '',
+          statut: _statut,
+          livraison: livraisonTexte,
+          dateEssayage: essayageTexte,
+          montant: montant,
+          avance: avance,
+          enregistrerAvance: true,
         );
       }
-    } else {
-      final commande = await _repo.create(
-        client: _client!,
-        modele: _modele!.trim(),
-        couturier: _couturier ?? '',
-        statut: _statut,
-        livraison: livraisonTexte,
-        dateEssayage: essayageTexte,
-        montant: montant,
-        avance: avance,
-      );
-      // Une avance versée à la création est un vrai paiement du client —
-      // on l'enregistre comme tel, pour que le total réellement versé et
-      // les rapports financiers restent exacts, et la facture correspondante
-      // est générée automatiquement dans la foulée.
-      if (avance > 0) {
-        await PaiementRepository().create(client: _client!, montant: avance, mode: 'Espèces', reference: commande.id);
-        await FactureRepository().creerDepuisCommande(commande);
-      }
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _saving = false);
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(error is StateError ? error.message.toString() : 'Enregistrement impossible.'),
+      ));
+      return;
     }
     if (!mounted) return;
     setState(() => _saving = false);
@@ -345,7 +340,7 @@ class _CommandeFormState extends State<_CommandeForm> {
           dropdownColor: AppColors.surface,
           isExpanded: true,
           hint: Text('Choisir…', style: TextStyle(color: context.textFaint)),
-          items: [for (final c in widget.clients) DropdownMenuItem(value: c.nom, child: Text(c.nom, style: TextStyle(color: context.textPrimary)))],
+          items: [for (final nom in {...widget.clients.map((c) => c.nom), if (_client != null) _client!}) DropdownMenuItem(value: nom, child: Text(nom, style: TextStyle(color: context.textPrimary)))],
           onChanged: (v) => setState(() => _client = v),
         ),
         const SizedBox(height: 14),
@@ -425,7 +420,7 @@ class _CommandeFormState extends State<_CommandeForm> {
                 children: [
                   Text('Avance versée', style: TextStyle(color: context.textMuted, fontSize: 12)),
                   const SizedBox(height: 6),
-                  TextField(controller: _avanceCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration()),
+                  TextField(controller: _avanceCtrl, readOnly: widget.existing != null, keyboardType: TextInputType.number, decoration: const InputDecoration()),
                 ],
               ),
             ),
@@ -434,7 +429,9 @@ class _CommandeFormState extends State<_CommandeForm> {
         Padding(
           padding: const EdgeInsets.only(top: 6),
           child: Text(
-            "Si une avance est indiquée, la facture correspondante sera créée automatiquement.",
+            widget.existing == null
+                ? "Si une avance est indiquée, la facture sera créée automatiquement."
+                : "Ajoute les nouveaux versements depuis Paiements.",
             style: TextStyle(color: context.textFaint, fontSize: 11.5, fontStyle: FontStyle.italic),
           ),
         ),
@@ -449,9 +446,9 @@ class _CommandeDetail extends StatefulWidget {
   final Commande commande;
   final VoidCallback onEdit;
   final void Function(String) onStatutChange;
-  final VoidCallback onFacturer;
+  final String telephone;
   final VoidCallback onDelete;
-  const _CommandeDetail({required this.commande, required this.onEdit, required this.onStatutChange, required this.onFacturer, required this.onDelete});
+  const _CommandeDetail({required this.commande, required this.onEdit, required this.onStatutChange, required this.telephone, required this.onDelete});
 
   @override
   State<_CommandeDetail> createState() => _CommandeDetailState();
@@ -459,6 +456,69 @@ class _CommandeDetail extends StatefulWidget {
 
 class _CommandeDetailState extends State<_CommandeDetail> {
   late String _statut;
+  bool _documentEnCours = false;
+
+  Future<void> _document(String action) async {
+    if (_documentEnCours) return;
+    setState(() => _documentEnCours = true);
+    final commande = widget.commande;
+    try {
+      if (action == 'recu') {
+        final actuelle = (await CommandeRepository().all())
+            .firstWhere((c) => c.id == commande.id);
+        final paiements = await PaiementRepository().all();
+        final verses = paiements.where((p) => p.reference == actuelle.id).toList();
+        if (!mounted) return;
+        if (verses.isEmpty) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Aucun versement enregistré pour cette commande.')),
+          );
+          return;
+        }
+        final dernier = verses.first;
+        final bytes = await PdfService.buildRecuPdf(
+          client: actuelle.client, montant: dernier.montant, date: dernier.date,
+          referenceFacture: actuelle.id, soldeRestant: actuelle.solde,
+          totalVerse: actuelle.avance,
+        );
+        if (mounted) await PdfService.shareOrDownload(bytes, 'Recu_${dernier.id}.pdf');
+      } else {
+        final facture = await FactureRepository().creerDepuisCommande(commande);
+        if (!mounted) return;
+        if (action == 'partager') {
+          final telephone = widget.telephone;
+          if (WhatsappService.numeroValide(telephone)) {
+            final continuer = await showDialog<bool>(
+              context: context,
+              builder: (dialog) => AlertDialog(
+                title: const Text('Partager la facture'),
+                content: Text('Client : ${commande.client}\nWhatsApp : $telephone\n'
+                    'Le numéro sera copié. Choisis le destinataire dans WhatsApp.'),
+                actions: [
+                  TextButton(onPressed: () => Navigator.pop(dialog, false), child: const Text('Annuler')),
+                  TextButton(onPressed: () => Navigator.pop(dialog, true), child: const Text('Partager le PDF')),
+                ],
+              ),
+            );
+            if (continuer != true || !mounted) return;
+            await Clipboard.setData(ClipboardData(text: telephone));
+          }
+          final bytes = await PdfService.buildFacturePdf(facture);
+          if (mounted) await PdfService.shareOrDownload(bytes, 'Facture_${facture.id}.pdf');
+        } else {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Facture ${facture.id} disponible.')),
+          );
+        }
+      }
+    } catch (_) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Impossible de préparer le document.')),
+      );
+    } finally {
+      if (mounted) setState(() => _documentEnCours = false);
+    }
+  }
 
   @override
   void initState() {
@@ -505,7 +565,7 @@ class _CommandeDetailState extends State<_CommandeDetail> {
                 decoration: BoxDecoration(color: context.cardBg, borderRadius: BorderRadius.circular(12)),
                 child: Column(children: [
                   Text(fmtFcfa(c.avance), style: TextStyle(color: AppColors.gold, fontWeight: FontWeight.w700)),
-                  Text('AVANCE VERSÉE', style: TextStyle(color: context.textFaint, fontSize: 9)),
+                  Text('TOTAL VERSÉ', style: TextStyle(color: context.textFaint, fontSize: 9)),
                 ]),
               ),
             ),
@@ -532,7 +592,13 @@ class _CommandeDetailState extends State<_CommandeDetail> {
         const SizedBox(height: 8),
         Text('Livraison prévue : ${c.livraison}', style: TextStyle(color: context.textFaint, fontSize: 12)),
         const SizedBox(height: 18),
-        GoldButton(label: 'Facturer cette commande', onPressed: widget.onFacturer),
+        GoldButton(label: 'Facturer cette commande', onPressed: () => _document('facturer')),
+        const SizedBox(height: 10),
+        GhostButton(label: 'Partager cette facture', onPressed: () => _document('partager')),
+        const SizedBox(height: 10),
+        GhostButton(label: 'Générer un reçu de paiement', onPressed: () => _document('recu')),
+        const SizedBox(height: 10),
+        Text('Reste à payer : ${fmtFcfa(c.solde)}'),
         const SizedBox(height: 10),
         GhostButton(label: 'Modifier cette commande', onPressed: widget.onEdit),
         const SizedBox(height: 10),
